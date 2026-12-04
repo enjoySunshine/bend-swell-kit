@@ -19,6 +19,9 @@ const unionGeom3 = require('../booleans/unionGeom3')
  *
  * For best performance, use convex geometries. Non-convex geometries are supported
  * when the second operand is convex, but require decomposition and are slower.
+ * Two non-convex geometries are handled by decomposing both into convex pieces,
+ * computing every pairwise sum, and unioning the results; the decomposition keeps
+ * concave corners (for example the inner corner of a bent brace) empty.
  *
  * @param {...Object} geometries - two geom3 geometries (second should be convex for non-convex first)
  * @returns {geom3} new 3D geometry representing the Minkowski sum
@@ -61,8 +64,233 @@ const minkowskiSum = (...geometries) => {
     return minkowskiSumNonConvexConvex(geomB, geomA)
   }
 
-  // Both non-convex: not yet supported
-  throw new Error('minkowskiSum of two non-convex geometries is not yet supported')
+  // Both non-convex: decompose both operands into convex pieces, compute
+  // every pairwise Minkowski sum and union the results. Minkowski sum
+  // distributes over union, so this yields the exact sum of the two solids
+  // and preserves concave inner corners instead of filling their hull.
+  return minkowskiSumNonConvexNonConvex(geomA, geomB)
+}
+
+/**
+ * Compute Minkowski sum of two non-convex geometries.
+ *
+ * Each geometry is partitioned into convex pieces. Because
+ *   (A1 ∪ … ∪ An) ⊕ (B1 ∪ … ∪ Bm) = ⋃(Ai ⊕ Bj),
+ * the sum of every pair of convex pieces is computed with the convex path
+ * and all resulting solids are fused by a boolean union.
+ */
+const minkowskiSumNonConvexNonConvex = (geomA, geomB) => {
+  const piecesA = decomposeIntoConvexPieces(geomA)
+  const piecesB = decomposeIntoConvexPieces(geomB)
+
+  if (piecesA.length === 0 || piecesB.length === 0) {
+    return geom3.create()
+  }
+
+  const parts = []
+  for (let i = 0; i < piecesA.length; i++) {
+    for (let j = 0; j < piecesB.length; j++) {
+      parts.push(minkowskiSumConvex(piecesA[i], piecesB[j]))
+    }
+  }
+
+  if (parts.length === 1) {
+    return parts[0]
+  }
+
+  return unionGeom3(parts)
+}
+
+/**
+ * Partition a geom3 into convex pieces.
+ *
+ * Axis-aligned polyhedra (the square-stock bent braces and axis-aligned CSG
+ * solids) are sliced at every coordinate plane present in their vertices;
+ * the resulting grid cells whose centre is inside the solid form an exact
+ * partition into axis-aligned boxes. Other polyhedra fall back to the
+ * face-local tetrahedron decomposition.
+ */
+const decomposeIntoConvexPieces = (geometry) => {
+  if (geom3.isConvex(geometry)) {
+    return [geometry]
+  }
+
+  const boxCells = decomposeAxisAlignedIntoBoxes(geometry)
+  if (boxCells !== null && boxCells.length > 0) {
+    return boxCells
+  }
+
+  return decomposeIntoTetrahedra(geometry)
+}
+
+/**
+ * Exact decomposition of an axis-aligned polyhedron into the grid cells that
+ * lie inside it. Returns null when the geometry contains a non-axis-aligned
+ * face so the caller can use another decomposition.
+ */
+const decomposeAxisAlignedIntoBoxes = (geometry) => {
+  const polygons = geom3.toPolygons(geometry)
+
+  if (polygons.length === 0) {
+    return []
+  }
+
+  const coordinates = { x: new Set(), y: new Set(), z: new Set() }
+
+  for (let i = 0; i < polygons.length; i++) {
+    const polygon = polygons[i]
+    const plane = poly3.plane(polygon)
+    const nx = Math.abs(plane[0])
+    const ny = Math.abs(plane[1])
+    const nz = Math.abs(plane[2])
+    const largest = Math.max(nx, ny, nz)
+
+    // An axis-aligned face has a unit normal along one coordinate axis.
+    if (largest < 1 - 1e-9) {
+      return null
+    }
+    const alongX = nx === largest
+    const alongY = !alongX && ny === largest
+    const otherComponents = alongX ? [ny, nz] : alongY ? [nx, nz] : [nx, ny]
+    if (otherComponents[0] > 1e-9 || otherComponents[1] > 1e-9) {
+      return null
+    }
+
+    for (const vertex of polygon.vertices) {
+      coordinates.x.add(vertex[0])
+      coordinates.y.add(vertex[1])
+      coordinates.z.add(vertex[2])
+    }
+  }
+
+  const xs = Array.from(coordinates.x).sort((a, b) => a - b)
+  const ys = Array.from(coordinates.y).sort((a, b) => a - b)
+  const zs = Array.from(coordinates.z).sort((a, b) => a - b)
+
+  const boxes = []
+  for (let ix = 0; ix < xs.length - 1; ix++) {
+    const x0 = xs[ix]
+    const x1 = xs[ix + 1]
+    if (x1 - x0 <= 1e-12) continue
+    for (let iy = 0; iy < ys.length - 1; iy++) {
+      const y0 = ys[iy]
+      const y1 = ys[iy + 1]
+      if (y1 - y0 <= 1e-12) continue
+      for (let iz = 0; iz < zs.length - 1; iz++) {
+        const z0 = zs[iz]
+        const z1 = zs[iz + 1]
+        if (z1 - z0 <= 1e-12) continue
+
+        const center = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2]
+        if (pointInsideGeom3(geometry, center)) {
+          boxes.push(createBoxGeom([x0, y0, z0], [x1, y1, z1]))
+        }
+      }
+    }
+  }
+
+  return boxes
+}
+
+/**
+ * Build an axis-aligned box geom3 from its min and max corners, using the
+ * same outward face winding as primitives.cuboid.
+ */
+const createBoxGeom = (min, max) => {
+  const [x0, y0, z0] = min
+  const [x1, y1, z1] = max
+
+  const polygons = [
+    [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], // -X
+    [[x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1]], // +X
+    [[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]], // -Y
+    [[x0, y1, z0], [x0, y1, z1], [x1, y1, z1], [x1, y1, z0]], // +Y
+    [[x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [x1, y0, z0]], // -Z
+    [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]] // +Z
+  ].map((vertices) => poly3.create(vertices))
+
+  return geom3.create(polygons)
+}
+
+/**
+ * Test whether a point lies inside a geom3 using a ray cast along +X.
+ *
+ * Each polygon is intersected as a whole (plane crossing followed by a
+ * 2D point-in-polygon test in the face plane), so triangulation diagonals
+ * never count a crossing twice. Grid cell centres sit strictly between
+ * coordinate planes, which keeps the ray away from mesh edges.
+ */
+const pointInsideGeom3 = (geometry, point) => {
+  const polygons = geom3.toPolygons(geometry)
+  const ox = point[0]
+  const oy = point[1]
+  const oz = point[2]
+
+  let crossings = 0
+
+  for (let i = 0; i < polygons.length; i++) {
+    const polygon = polygons[i]
+    const plane = poly3.plane(polygon)
+    const nx = plane[0]
+    const ny = plane[1]
+    const nz = plane[2]
+    const w = plane[3]
+
+    // Ray direction is (1, 0, 0), so only the X normal component matters.
+    if (Math.abs(nx) < 1e-12) continue // plane parallel to the ray
+
+    const t = (w - (nx * ox + ny * oy + nz * oz)) / nx
+    if (t <= 1e-9) continue // crossing at or behind the ray origin
+
+    // Intersection point q = (ox + t, oy, oz); project the face and q onto
+    // the two coordinates of the plane's dominant normal axis.
+    const absX = Math.abs(nx)
+    const absY = Math.abs(ny)
+    const absZ = Math.abs(nz)
+    let project
+    let q2
+    if (absX >= absY && absX >= absZ) {
+      project = (v) => [v[1], v[2]]
+      q2 = [oy, oz]
+    } else if (absY >= absX && absY >= absZ) {
+      project = (v) => [v[0], v[2]]
+      q2 = [ox + t, oz]
+    } else {
+      project = (v) => [v[0], v[1]]
+      q2 = [ox + t, oy]
+    }
+
+    const polygon2 = polygon.vertices.map(project)
+    if (pointInPolygon2(polygon2, q2[0], q2[1])) {
+      crossings++
+    }
+  }
+
+  return crossings % 2 === 1
+}
+
+/**
+ * Ray-casting point-in-polygon test for a 2D polygon.
+ */
+const pointInPolygon2 = (polygon, px, py) => {
+  let inside = false
+  const count = polygon.length
+
+  for (let i = 0, j = count - 1; i < count; j = i++) {
+    const xi = polygon[i][0]
+    const yi = polygon[i][1]
+    const xj = polygon[j][0]
+    const yj = polygon[j][1]
+
+    if ((yi > py) !== (yj > py)) {
+      const xIntersection = ((xj - xi) * (py - yi)) / (yj - yi) + xi
+      if (px < xIntersection) {
+        inside = !inside
+      }
+    }
+  }
+
+  return inside
 }
 
 /**
@@ -162,7 +390,7 @@ const createTetrahedronPolygons = (p0, p1, p2, p3) => {
     poly3.create([p0, p2, p1]), // base seen from p3
     poly3.create([p0, p1, p3]), // face opposite p2
     poly3.create([p1, p2, p3]), // face opposite p0
-    poly3.create([p2, p0, p3])  // face opposite p1
+    poly3.create([p2, p0, p3]) // face opposite p1
   ]
 }
 
